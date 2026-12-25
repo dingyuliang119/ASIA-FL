@@ -1,0 +1,140 @@
+# fed_config_casia2_unet_edge.yaml —— CASIA2 + unet 头 + **/4 轻量门控分支（edge）**
+#
+# 与 fed_config_casia2_unet.yaml 的差异**只有一处**：model.head_edge = true（129 参数）。
+# 其余全部逐项相同（CASIA2 / 4635 训 + 106 验 / 351 张真图 / 2e-4 faithful / λdice 0 /
+# select_by=iou_fg_t / val_frac 0.02 / 80 轮），这样两个 run 的差额只能归到这条分支上。
+#
+# 关于分支本身
+# ------------
+#   旧头 `Fusion_block.forward(p, i, d)`：`edge_att = sigmoid(d)`，`out = conv(g*p + (1-g)*i)`，
+#   其中 `d` 来自输入图上的 sobel 支路。这次接回来的是它的**同构极简版**：
+#     g  = sigmoid(conv1x1(p))        # dec_dim → 1，129 参数（0.13K）
+#     p' = g * p + (1 - g) * f1       # f1 = stage1 侧连接特征（/4、dec_dim）
+#   不引入 sobel、不引入额外卷积，问的是"边界门控的残差混合本身值不值"，而不是把旧头
+#   那套 43M 的耦合（sobel + NMF + 48 网格）整体搬回来（那套已被证明问题在前三处）。
+#   初始化是 nn.Conv2d 默认 → g≈0.5，起点为 p 与 f1 等权混合。
+#
+# ⚠ 一个必须先想清楚的实验设计问题：起始 g0
+# ------------------------------------------
+#   off 版（baseline）的 /4 特征是 `p' = p`。若本分支从 g=0.5 起步，`p' = 0.5p + 0.5f1`
+#   在**第 0 步**就和 baseline 不同 —— 于是"A/B 的差异"里混进了"起点不同"，事后无法
+#   判断增益/损失是门控学出来的，还是初始化带进来的。
+#
+#   实测（256 输入、随机初始化、两网共用同一份权重，只差 edge_gate）：
+#     g0    起点 p'              logit 相对偏离    门控梯度 g0(1-g0)
+#     0.50  0.50p + 0.50f1       29.0%            0.250
+#     0.90  0.90p + 0.10f1        5.7%            0.090
+#     0.95  0.95p + 0.05f1        2.8%            0.0475
+#     0.99  0.99p + 0.01f1        0.6%            0.0099
+#   g0=0.5 的 29% 起点偏离，比要测的效应量（历史 IoU 0.19→0.24，约 26%）还大，用它做
+#   A/B 结论无法归因，所以本文件定 0.95：起点偏离降到 2.8%，代价是门控自身梯度弱 5.3 倍。
+#   注意 0.95 **不是**"数值重合"，只是"小扰动"；想逐位重合得改成零初始化的标量缩放
+#   （p' = p + a*(f1-p)，a=0），那是改架构（+1 参数），不在这次的范围里。
+#
+#   判读：history 里同时记 `gate_g`（=g0）与 `gate_w`（=mean|w|）。若跑完 gate_g 仍≈0.95
+#   且 gate_w≈0.045（= kaiming 初值），说明这个标量整段没动 —— 那时结论只能说
+#   "残差混合有用/没用"，不能说"门控有用/没用"；需要的话降 g0 或单独给门控调 lr 重跑。
+#   想跑字面的等权混合版：`--head-edge-g0 0.5`（命令行覆盖不改 config_sha1）。
+#
+# 前置：先用 fed_tools/probe_head.py 走一遍结构审计（形状/梯度/存取/ΔW 注入面/确定性）。
+#
+# 原文件头部的其余说明（为什么换 CASIA2、为什么 val_frac=0.02、为什么 select_by=iou_fg_t）
+# 见 fed_config_casia2_unet.yaml —— 这里不重复，避免两份注释各自演化后互相矛盾。
+
+project:
+  data_root: data_dir
+  run_root: runs_fed
+  official_ckpt_dir: checkpoint/Convnext_checkpoint
+  official_ckpt_name: Convnext
+
+model:
+  img_size: 256
+  head: unet              # UNetDecoderHead：4 级特征 96/192/384/768 → dec_dim → /2 logit
+  dec_dim: 128
+  head_refine: x2         # off=/4, x2=/2, x4=/1
+  # ★ 本文件与 fed_config_casia2_unet.yaml 的**唯一差异**就是这个开关。
+  #   在 /4 处接一条轻量门控分支：g = sigmoid(conv1x1(p))，p ← g*p + (1-g)*f1，
+  #   f1 是 stage1 的侧连接特征（同 /4 分辨率、同 dec_dim）。参数量 dec_dim+1 = 129。
+  #   这是旧头 Fusion_block.forward(p, i, d) 的同构极简版：门控语义一致（sigmoid 混合
+  #   解码特征与编码器侧特征），但门控来源从 sobel 支路换成 p 自己，且不加任何额外卷积。
+  #   判断有用与否必须**成对跑**：本文件（on）vs 不带这个开关的那份（off），其余逐项相同。
+  head_edge: true
+  # 门控起始值（sigmoid 之后的 g，不是 logit）。0.95 = 起点 p'=0.95p+0.05f1，
+  # 相对 baseline 只偏 2.8%，A/B 差额才可归因于门控学习；0.5 = 字面等权混合（偏 29%）。
+  # 详见文件头"起始 g0"那张实测表，别在这里随手改。
+  # 想跑 0.5 版不用改这行：`--head-edge-g0 0.5`（CLI 覆盖，不动 config_sha1）。
+  head_edge_g0: 0.95
+  # 对 head=unet 完全无效（新头里没有 HamBurger），但必须显式写 false：
+  # summary.recipe.use_ham 是照配置原样记录的，省掉这行会记成默认 True，
+  # 与 legacy 那批（false）并排时看着像"多动了一个变量"。
+  use_ham: false
+
+recipe:
+  # 原仓库 utils/config.py 的原值 + 原语义（decay_step = 800//5 = 160，与本次轮数无关）。
+  # 80 轮内只用到第一档 → 全程 2e-4，一次不降。
+  lr_strategy: [2.0e-4, 1.0e-4, 5.0e-5, 2.5e-5, 1.25e-5]
+  learning_step: 5
+  lr_schedule: faithful
+  lr_decay_ref: 800
+  num_epochs: 800         # 只影响阶梯宽度的参考值，不影响本次轮数
+  batch_size: 16
+  num_workers: 4
+  loss_scope: batch
+  lambda_dice: 0.0
+  dice_mode: image
+  seed: 40
+
+server_pretrain:
+  include_authentic: true     # 351 张真图 = 6.6%，原仓库口径是 25%
+  aug: true
+  subset_frac: 1.0
+  sources:
+    - {root: CASIA2, kind: casia, weight: 1.0}
+  epochs: 80
+  batch_size: 16
+  samples_per_epoch: 0        # 0 = 整个训练集一遍
+  train_probe: 150            # 占 4635 的 3.2%（CASIA1 时是 21.6%，太大）
+  max_per_epoch: 0
+  select_by: iou_fg_t         # ← 关键：不再按训练集拟合度存权重
+  sweep_thr: true
+  save_every: 10
+  val_split: group            # 按原图分组，验证集的原图不出现在训练集
+  val_frac: 0.02              # 实测：0.10 会吃掉 37.9% 的训练集
+
+data:
+  domains: [columbia, Coverage, DSO, NIST16, IMD2020]
+  include_authentic: true
+  train_frac: 0.7
+  admit_frac: 0.15
+  min_test: 20
+  limit: 0
+  seed: 42
+
+federated:
+  rounds: 10
+  upload_every: 1
+  local_epochs: 1
+  batch_size: 8
+  order: given
+  seed: 42
+
+delta:
+  stages: [1, 2]
+  include_downsample: true
+  include_prompt: false
+  rho: 0.2
+  alpha: 0.5
+  signal: delta
+  dtype: fp16
+  admit_metric: bce_bal
+  admit_tau: 0.0              # 占位；每个 LODO run 用 fed_tools/calib_tau.py 单独标定
+  admit_rho: 0.0
+  strict: true
+
+eval:
+  logit_threshold: false
+  with_img_metrics: true
+  official: true
+  official_max: 0
+  local_upper_bound: true
+  batch_size: 4

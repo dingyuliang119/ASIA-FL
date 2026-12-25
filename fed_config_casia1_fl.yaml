@@ -1,0 +1,121 @@
+# fed_config_casia1_fl.yaml —— 阶段 3：以 CASIA1 为可信服务端起点，5 条业务线联邦
+#
+# 与 fed_config_casia1_fullfit.yaml 的差异**只有三处**，其余全部照抄，这样
+# "预训练 → FL" 才是同一个骨架上的续接，不是两套配方：
+#   model.use_ham : false          （必须与预训练一致，否则载入的权重结构对不上）
+#   data.domains  : 5 条业务线      （客户端；默认值本来就是这个，这里显式写出来）
+#   federated/delta/eval           （默认值抄进来，方便单点调参，不改默认）
+#
+# ⚠ 起点权重
+# -----------
+# `--stage fed` 只认 `<run_root>/<tag>/pretrain.pth`（不认 global.pth，避免静默续训；
+# 见 fed_train.py:860 那段的注释）。所以 **tag 必须指向一份"权重就是好权重"的 run**：
+#   · 若 tag 指向 casia1_v1_256，载入的是 ep59（tr_iou_fg 0.2217）——不要这样用；
+#   · 正确做法：重跑一次 pretrain 且 `select_by: tr_iou_fg`（其余配置一字不改，
+#     曲线与本次完全同一条），存下来的是 ep394 那份 0.86 的权重，tag 用 casia1_v1_fit。
+#
+# 评估口径（与论文对齐的唯一四条）
+# --------------------------------
+#   阈值固定 0.5 / 只算篡改图 / 逐图均值优先 / 极性不兜底。
+#   FL 的正式成绩用 fed_tools/xdom_table.py，不用 fed/metrics.py 的 f1/miou（二类宏平均）。
+#
+# LODO 是硬要求
+# -------------
+#   评估 NIST16 时，客户端里**不能有 NIST16**：
+#     --clients columbia,Coverage,DSO,IMD2020
+#   否则拿到的是 in-domain 提升，不是跨域能力。5 个域 = 5 次训练 = 5 个 run。
+#
+# 用法
+# ----
+#   # 单域 LODO 示例：留出 NIST16
+#   python fed_train.py --config fed_config_casia1_fl.yaml --stage fed \
+#       --tag fl_lodo_nist16 --clients columbia,Coverage,DSO,IMD2020 --rounds 10
+#
+#   # 出表（5 个 run 各一次）
+#   python fed_tools/xdom_table.py --ckpt runs_fed/fl_lodo_nist16/global.pth \
+#       --config fed_config_casia1_fl.yaml --source official --domains NIST16 --seed 0 \
+#       --out runs_fed/xdom_fl_lodo_nist16.json
+
+project:
+  data_root: data_dir
+  run_root: runs_fed
+  official_ckpt_dir: checkpoint/Convnext_checkpoint
+  official_ckpt_name: Convnext
+
+model:
+  img_size: 256
+  use_ham: false          # 必须与预训练一致：两种结构的键相同、能加载，但前向差一次重构
+  # 输出头融合网格 = grid_ratio × 输入（2026-12-14 修掉写死 48×48）
+  #   0.25   → 256 出 64×64（本次要试的档）
+  #   0.1875 → 256 出 48×48，与 casia1_v1_fit / casia1_v1_256 / v6 / v7 那批旧 run 一致
+  grid_ratio: 0.25
+
+recipe:
+  lr_strategy: [2.0e-5, 1.0e-5, 5.0e-6, 2.5e-6, 1.25e-6]
+  learning_step: 5
+  lr_schedule: faithful
+  lr_decay_ref: 800
+  num_epochs: 800
+  batch_size: 16
+  num_workers: 4
+  loss_scope: batch
+  lambda_dice: 0.0
+  dice_mode: image
+  seed: 40
+
+server_pretrain:
+  # 只在 `--stage all` 时会真的重训；`--stage fed` 直接载 pretrain.pth，这段不生效。
+  include_authentic: false
+  aug: true
+  subset_frac: 1.0
+  sources:
+    - {root: CASIA1, kind: casia1, weight: 1.0}
+  epochs: 400
+  batch_size: 16
+  samples_per_epoch: 0
+  train_probe: 150
+  max_per_epoch: 0
+  select_by: tr_iou_fg     # ← 与 fullfit 不同：存"拟合最好那一轮"，这是 FL 该用的起点
+  sweep_thr: true
+  val_split: group
+  val_frac: 0.10
+
+data:
+  # 客户端业务线。LODO 时用 --clients 从这里减掉被评估域。
+  domains: [columbia, Coverage, DSO, NIST16, IMD2020]
+  include_authentic: true
+  train_frac: 0.7
+  admit_frac: 0.15         # 准入集不进报告，避免选择泄漏
+  min_test: 20
+  limit: 0
+  seed: 42
+
+federated:
+  rounds: 10               # 每轮 = 各客户端本地 1 遍 + 一次上行/注入
+  upload_every: 1
+  local_epochs: 1
+  batch_size: 8
+  order: given
+  seed: 42
+
+delta:
+  # 上行面：ConvNeXt stage1/2 的通道级 ΔW。rho 是上行通道比例，alpha 是注入步长。
+  stages: [1, 2]
+  include_downsample: true
+  include_prompt: false
+  rho: 0.2
+  alpha: 0.5
+  signal: delta
+  dtype: fp16
+  admit_metric: bce_bal
+  admit_tau: 0.0
+  admit_rho: 0.0
+  strict: true
+
+eval:
+  logit_threshold: false
+  with_img_metrics: true
+  official: true
+  official_max: 0
+  local_upper_bound: true
+  batch_size: 4

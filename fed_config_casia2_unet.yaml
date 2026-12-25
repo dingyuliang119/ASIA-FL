@@ -1,0 +1,136 @@
+# fed_config_casia2_unet.yaml —— CASIA2 起点 + 新解码头（head=unet）
+#
+# 与 fed_config_casia1_unet.yaml 的差异**只有四处**，每一处都有 2026-12-14 的实测依据：
+#
+#   1) server_pretrain.sources  : CASIA1 → **CASIA2**
+#        u_pretrain_casia1（400 轮）暴露的根因不是 lr、不是结构，是数据量：
+#        CASIA1 训练集只有 693 张（920 张里 93 给验证 + 134 因与验证集同源被整组剔除），
+#        400 轮 = 每张图看了 400 遍 → 训练集 IoU 0.82 / 留出集 0.1365，典型死记硬背。
+#        CASIA2 可用 4979 张篡改图 + 351 张真图 = 5330，是 CASIA1 的 7.7 倍。
+#   2) include_authentic        : false → **true**
+#        原仓库 utils/config.py 的 train_ratio = [0.25,0.25,0.25,0.25]，即 25% 真图混训；
+#        我们一直跑的是 0%。真图以 mask=None 进 pairs、在 DomainDataset._read 里合成全 0
+#        掩膜（**不是被丢弃**，2026-12-14 用 scan_domain 实测确认）。
+#        CASIA1 上没有 `Authentic/` 目录，所以开不开都是 n_auth=0；CASIA2 有 351 张。
+#   3) select_by                : tr_iou_fg → **iou_fg_t**
+#        u_pretrain_casia1 里 select_by=tr_iou_fg 选中了 ep382（训练集 0.8246 / 留出集 0.1365），
+#        也就是把**过拟合最严重**的那轮存成了 pretrain.pth。留出集峰值其实在 ep99（0.1939）。
+#        选模键必须改成留出集指标，否则下游全部从最差权重出发。
+#   4) val_frac                 : 0.10 → **0.02**
+#        在 CASIA2 上实测（group 切分含同源剔除）：
+#          val_frac 0.10 → 验证 533 / 训练 3312（丢 37.9%）；0.02 → 验证 106 / 训练 4635（丢 13.0%）。
+#        106 张的 iou_fg_t 每轮 sd≈0.014，用来看趋势和选模够用；再大就是拿训练数据换噪声更小的曲线。
+#
+# ⚠ 配方里**没有跟着改**的东西，以及为什么不改：
+#   · lr_strategy 仍是 [2e-4 …] / faithful（decay_step 160）：2e-4 比 2e-5 明显好（cov 4.66→2.10、
+#     留出集 IoU +23%），而且 80 轮内不会降档，全程 2e-4。**别再往上加**，2e-4 已在稳定边缘
+#     （每 10 轮增量 -0.018 → +0.079，抖动是 2e-5 的 5 倍）。
+#   · lambda_dice 仍是 0.0：dice 0.2 与 baseline 的 A/B 已证差异 ≤0.0026，是噪声。
+#   · batch_size 仍是 16（原仓库是 24）：为了和 u_probe_* / u_pretrain_casia1 那几条线可比。
+#   · img_size 仍是 256：先只动数据这一个变量，512 留给 A2 消融。
+#
+# 成本（按实测 0.32 s/step 估）：4635 张 / bs16 ≈ 290 step/epoch，
+#   80  epoch ≈ 23,000 step ≈ 2.0 小时
+#   60  epoch ≈ 17,400 step ≈ 1.5 小时（--pretrain-epochs 60 可覆盖）
+#
+# 判据（跑完先看这三个，别先看 IoU 均值）：
+#   · 留出集峰值出现在第几轮、之后是否还继续掉 → 掉就是又过拟合了
+#   · cov（末 20 轮均值）是否落在 [0.9, 1.5]
+#   · recall_t / precision_t 是否都不低于 0.3（u_pretrain_casia1 末段 recall 塌到 0.24）
+#
+# 用法
+# ----
+#   python fed_tools/check_data.py --config fed_config_casia2_unet.yaml    # 先确认 n_auth>0
+#   python fed_train.py --config fed_config_casia2_unet.yaml --stage pretrain \
+#       --tag u_pretrain_casia2 --pretrain-epochs 80
+#   python fed_tools/grid_report.py runs_fed/u_pretrain_casia1 runs_fed/u_pretrain_casia2
+#
+# 跑通之后 fed_paper_spec.yaml 的 train_on / t1_note 要跟着改：MVSS 基线多为 CASIAv2 训练，
+# 换成 CASIA2 后「CASIAv1 对我们是同域、对基线是跨域」那个 † 可以整条删掉。**等这轮确认再改**，
+# 别提前动 spec（现在指向的还是 u_pretrain_casia1）。
+
+project:
+  data_root: data_dir
+  run_root: runs_fed
+  official_ckpt_dir: checkpoint/Convnext_checkpoint
+  official_ckpt_name: Convnext
+
+model:
+  img_size: 256
+  head: unet              # UNetDecoderHead：4 级特征 96/192/384/768 → dec_dim → /2 logit
+  dec_dim: 128
+  head_refine: x2         # off=/4, x2=/2, x4=/1
+  # 对 head=unet 完全无效（新头里没有 HamBurger），但必须显式写 false：
+  # summary.recipe.use_ham 是照配置原样记录的，省掉这行会记成默认 True，
+  # 与 legacy 那批（false）并排时看着像"多动了一个变量"。
+  use_ham: false
+
+recipe:
+  # 原仓库 utils/config.py 的原值 + 原语义（decay_step = 800//5 = 160，与本次轮数无关）。
+  # 80 轮内只用到第一档 → 全程 2e-4，一次不降。
+  lr_strategy: [2.0e-4, 1.0e-4, 5.0e-5, 2.5e-5, 1.25e-5]
+  learning_step: 5
+  lr_schedule: faithful
+  lr_decay_ref: 800
+  num_epochs: 800         # 只影响阶梯宽度的参考值，不影响本次轮数
+  batch_size: 16
+  num_workers: 4
+  loss_scope: batch
+  lambda_dice: 0.0
+  dice_mode: image
+  seed: 40
+
+server_pretrain:
+  include_authentic: true     # 351 张真图 = 6.6%，原仓库口径是 25%
+  aug: true
+  subset_frac: 1.0
+  sources:
+    - {root: CASIA2, kind: casia, weight: 1.0}
+  epochs: 80
+  batch_size: 16
+  samples_per_epoch: 0        # 0 = 整个训练集一遍
+  train_probe: 150            # 占 4635 的 3.2%（CASIA1 时是 21.6%，太大）
+  max_per_epoch: 0
+  select_by: iou_fg_t         # ← 关键：不再按训练集拟合度存权重
+  sweep_thr: true
+  save_every: 10
+  val_split: group            # 按原图分组，验证集的原图不出现在训练集
+  val_frac: 0.02              # 实测：0.10 会吃掉 37.9% 的训练集
+
+data:
+  domains: [columbia, Coverage, DSO, NIST16, IMD2020]
+  include_authentic: true
+  train_frac: 0.7
+  admit_frac: 0.15
+  min_test: 20
+  limit: 0
+  seed: 42
+
+federated:
+  rounds: 10
+  upload_every: 1
+  local_epochs: 1
+  batch_size: 8
+  order: given
+  seed: 42
+
+delta:
+  stages: [1, 2]
+  include_downsample: true
+  include_prompt: false
+  rho: 0.2
+  alpha: 0.5
+  signal: delta
+  dtype: fp16
+  admit_metric: bce_bal
+  admit_tau: 0.0              # 占位；每个 LODO run 用 fed_tools/calib_tau.py 单独标定
+  admit_rho: 0.0
+  strict: true
+
+eval:
+  logit_threshold: false
+  with_img_metrics: true
+  official: true
+  official_max: 0
+  local_upper_bound: true
+  batch_size: 4

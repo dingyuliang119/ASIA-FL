@@ -1,0 +1,153 @@
+# fed_config_casia1_unet.yaml —— 阶段 3b：CASIA1 起点 + **新解码头（head=unet）**
+#
+# 与 fed_config_casia1_fl.yaml 的差异**只有 model 段**（解码头换型），其余一字不动，
+# 这样"旧头 vs 新头"才是同一个骨架上的对照，不是两套配方：
+#   model.head        : unet      （旧文件是隐式的 legacy）
+#   model.dec_dim     : 128       （侧连接/融合通道）
+#   model.head_refine : x2        （logit 出到 /2；off=/4、x4=/1）
+#   model.use_ham     : 已删除     （新头里没有 HamBurger，这条失效）
+#   model.grid_ratio  : 已删除     （新头是原生 stride 上全卷积，不再有"融合网格"）
+#
+# ⚠ 与旧头**不共享权重**
+# ---------------------
+#   头部参数全新初始化（编码器 ConvNeXt-T 结构不变，但旧 pretrain.pth 仍无法整份加载）。
+#   所以：
+#     · `--stage all` 可以从头训（推荐第一次就这么跑）；
+#     · `--stage fed` 需要一个**新头训出来的** `runs_fed/<tag>/pretrain.pth`；
+#     · 用旧 ckpt（casia1_v1_fit / casia1_v1_256 / v6 / v7）必须配
+#       `fed_config_casia1_fl.yaml`（legacy），否则 strict 加载会直接报错 —— 这是故意的。
+#
+# 结构规模（256 输入，fwd/bwd 已 CPU 验证）
+# ---------------------------------------
+#   全模型 28.85M（旧头 70.96M）；头部 0.76M（旧头 43M）；
+#   输出直接给到 128×128（/2），再双线性到输入尺寸 —— 没有 48/64 网格这一步。
+#
+# 评估口径（与论文对齐的唯一四条）
+# --------------------------------
+#   阈值固定 0.5 / 只算篡改图 / 逐图均值优先 / 极性不兜底。
+#
+# 用法
+# ----
+#   # 1) 真机冒烟（先确认显存 + 日志出现 head=unet）
+#   python fed_train.py --config fed_config_casia1_unet.yaml --stage pretrain \
+#       --tag _unet_smoke --pretrain-epochs 1
+#
+#   # 2) 正式预训练（与 casia1_v1_fit 同 recipe，只换解码头）
+#   python fed_train.py --config fed_config_casia1_unet.yaml --stage pretrain \
+#       --tag casia1_unet_fit --pretrain-epochs 400 --pretrain-select-by tr_iou_fg
+#
+#   # 3) 跨域（与 R0 同口径）
+#   python fed_tools/xdom_table.py --ckpt runs_fed/casia1_unet_fit/pretrain.pth \
+#       --config fed_config_casia1_unet.yaml --source official \
+#       --domains NIST16,columbia,Coverage,IMD2020,DSO --img-size 256 \
+#       --batch-size 2 --seed 0 --out runs_fed/xdom_unet.json
+#
+#   # 4) 并排判读（看 tr_iou / 拟合 cover / iou_fg_t / F1_t）
+#   python fed_tools/grid_report.py runs_fed/casia1_v1_fit runs_fed/casia1_unet_fit
+
+project:
+  data_root: data_dir
+  run_root: runs_fed
+  official_ckpt_dir: checkpoint/Convnext_checkpoint
+  official_ckpt_name: Convnext
+
+model:
+  img_size: 256
+  head: unet              # ← 本次唯一的结构性改动
+  dec_dim: 128
+  head_refine: x2         # off=/4, x2=/2, x4=/1
+  # 对 head=unet **完全无效**（新头里不建 HamDecoder / HamBurger，remove_ham 不会被调用），
+  # 但必须显式写 false：`summary.recipe.use_ham` 是照配置原样记录的，省掉这一行就会记成
+  # 默认 True，与 legacy 那批（false）并排时看着像"多动了一个变量"。
+  # 冒烟 run `runs_fed/unet_smoke` 的配方行就是这么被记成 True 的（2026-12-14 发现）。
+  use_ham: false
+
+recipe:
+  # 2026-12-14：整条阶梯改回**原仓库 `utils/config.py` 的原值**（2e-4 起），
+  # 之前 fed 各配置用的是同比降 10 倍的 [2e-5 …]。
+  #   pscc_args.lr_strategy = [2e-4, 1e-4, 5e-5, 2.5e-5, 1.25e-5]   # finetune, 175 epoch
+  #   pscc_args.lr_decay_step = num_epochs // learning_step = 800 // 5 = 160
+  # 配合下面的 lr_schedule: faithful，语义就是"每档 160 epoch、与本次跑多少轮无关"：
+  # 跑 60 个 epoch 时 **全程 2e-4，一次都不降档**（原 train.py 跑 40/60/175 轮也是这个行为）。
+  #
+  # ⚠ 反证留在明处，别当成随手调大：2026-12-03 在 CASIA2 / 4473 张 / batch 24 上，
+  #   同样 2000 步实测过首项 2e-4 与 2e-5：
+  #     2e-4 → loss 0.362, iou 0.363, best 0.494, cover 2.3x
+  #     2e-5 → loss 0.105, iou 0.653, best 0.749, cover 1.47x
+  #   当时的结论是"batch 24 下梯度噪声约 13 倍，2e-4 把模型顶在平台震荡"。
+  #   本次与那次有三处不同，所以值得重测而不是直接采信旧结论：
+  #     · 数据是 CASIA1、batch 16（样本远少于 4473）；
+  #     · 解码头换成 unet（0.70M，旧头 43M）——2e-4 对 0.7M 的新头远比对新头+旧头整包温和；
+  #     · 前两个 run 用 spread 把 60 轮的末段 lr 压到 1.25e-6，等于只跑了 1/2.6 的学习量。
+  #   判据不变：若 60 轮内 cover 不往 1 收、或 tr_iou_fg 在 ep20 前就掉头，先怀疑 lr 过大，
+  #   回退只需把这一行改回 [2.0e-5, 1.0e-5, 5.0e-6, 2.5e-6, 1.25e-6]。
+  lr_strategy: [2.0e-4, 1.0e-4, 5.0e-5, 2.5e-5, 1.25e-5]
+  learning_step: 5
+  lr_schedule: faithful
+  lr_decay_ref: 800
+  num_epochs: 800
+  batch_size: 16
+  num_workers: 4
+  loss_scope: batch
+  lambda_dice: 0.0
+  dice_mode: image
+  seed: 40
+
+server_pretrain:
+  include_authentic: false
+  aug: true
+  subset_frac: 1.0
+  sources:
+    - {root: CASIA1, kind: casia1, weight: 1.0}
+  epochs: 400
+  batch_size: 16
+  samples_per_epoch: 0
+  train_probe: 150
+  max_per_epoch: 0
+  select_by: tr_iou_fg
+  sweep_thr: true
+  val_split: group
+  val_frac: 0.10
+
+data:
+  domains: [columbia, Coverage, DSO, NIST16, IMD2020]
+  include_authentic: true
+  train_frac: 0.7
+  admit_frac: 0.15
+  min_test: 20
+  limit: 0
+  seed: 42
+
+federated:
+  rounds: 10
+  upload_every: 1
+  local_epochs: 1
+  batch_size: 8
+  order: given
+  seed: 42
+
+delta:
+  stages: [1, 2]
+  include_downsample: true
+  include_prompt: false
+  rho: 0.2
+  alpha: 0.5
+  signal: delta
+  dtype: fp16
+  # 2026-12-15 消融 A（在 quick 配置上只改这一项）：bce_bal → soft_dice
+  #   eval 五域均值 iou_fg .2864→.3261，official 四域均值 .3597→.4205，cover 均值 4.12→2.46。
+  #   机理：bce_bal 的 mask_balance 把正负各抬到 0.5（先验偏移），经准入门把漂移方向锁在超报；
+  #   soft_dice 对背景的梯度为正（压低背景概率），只放行不推面积的载荷。
+  #   ⚠ 判据变了 τ 的尺度也变了（.0224 → .00658），每个 run 仍由 calib_tau.py 重标，别抄旧 τ。
+  admit_metric: soft_dice
+  admit_tau: 0.0
+  admit_rho: 0.0
+  strict: true
+
+eval:
+  logit_threshold: false
+  with_img_metrics: true
+  official: true
+  official_max: 0
+  local_upper_bound: true
+  batch_size: 4

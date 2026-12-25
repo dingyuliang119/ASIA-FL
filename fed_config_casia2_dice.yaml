@@ -1,0 +1,68 @@
+# fed_config_casia2_dice.yaml —— 单变量：给平衡 BCE 加 0.5 的 dice 项，专攻小目标断层
+#
+# 要回答的问题
+# ------------
+# CASIA2 全量 4979 张（其中 ≥4649 张是训练过的）读数：
+#   全量 IoU 0.2020，阈值扫遍 0.2~0.95 纹丝不动，oracle 也只 0.2705
+#   按 GT 面积分桶：0~1% → 0.021 | 1~5% → 0.114 | 5~15% → 0.280 | 15%+ → 0.549
+# NIST16 同一套分桶是 0.77 / 0.93 / 0.98 / 0.98，几乎是平的。
+#
+# 解释：逐像素平衡 BCE 对每个像素等权，0~1% 面积的目标只贡献 0.5% 的梯度，
+# 被 15%+ 的大目标按 30 倍压着。模型把容量全给了大块，小块直接放弃。
+# NIST16 之所以没有断层，是 564 张小样本"记住位置"这条捷径把它盖住了。
+#
+# 所以这一轮只改一个旋钮：lambda_dice 0 → 0.5。
+# dice 直接优化区域重叠，梯度按 |pred∩gt| / (|pred|+|gt|) 归一化，
+# 小目标的梯度权重自动抬高，不受像素数支配。
+#
+# 口径（与 canary_t200 对齐，便于单变量比较）
+# ------------------------------------------
+#   · 单域 CASIA2，同 batch 24、同 lr 2e-4 faithful、同 flip=false
+#   · 原口径 1 epoch = 一遍全量：CASIA2 4649 张 → 194 step/epoch，6 epoch = **1164 step**。
+#     注意这和 canary_t200（38800 step，每图 200 遍）不是同量级，别拿两者直接比步数。
+#   · val_split: group 持出（canary 口径），val_frac 0.05 → 约 232 张验证图，
+#     比 canary 那次的 24 张稳得多；24 张的均值标准误约 ±0.08，本来就说明不了问题
+#
+# 判读
+# ----
+#   · 0~1% 桶从 0.02 抬到 0.15 以上、全量 IoU 到 0.30+ → dice 有效，继续调权重/分辨率
+#   · 各桶几乎不动、全量仍是 0.20 附近       → 不是 loss 权重问题，是 256 分辨率下
+#     小目标信息已经没了（800x552 缩 3 倍，0.5% 面积只剩约 18x18 像素），
+#     下一步要试原分辨率裁剪或 img_size 512
+#
+# 用法（GPU 机，约 2.5~3 h）：
+#   python fed_train.py --config fed_config_casia2_dice.yaml --stage pretrain \
+#       --tag casia2_dice --pretrain-epochs 6
+
+project:
+  data_root: data_dir
+  run_root: runs_fed
+  official_ckpt_dir: checkpoint/Convnext_checkpoint
+  official_ckpt_name: Convnext
+
+model:
+  img_size: 256
+
+recipe:
+  lr_strategy: [2.0e-4, 1.0e-4, 5.0e-5, 2.5e-5, 1.25e-5]
+  learning_step: 5
+  lr_schedule: faithful
+  lr_decay_ref: 800
+  num_epochs: 800
+  batch_size: 24
+  num_workers: 4
+  loss_scope: batch
+  lambda_dice: 0.5           # ← 唯一改动。可按 0.25 / 0.5 / 1.0 做梯度消融
+  seed: 40
+
+server_pretrain:
+  sources:
+    - {root: CASIA2, kind: casia2, weight: 1.0}
+  epochs: 6
+  batch_size: 24
+  samples_per_epoch: 0      # 0 = 跟随数据集大小（原口径：1 epoch = 一遍全量），160000 是原脚本里没被用到的死字段
+  max_per_epoch: 0
+  select_by: iou_fg_t
+  sweep_thr: true
+  val_split: group
+  val_frac: 0.05

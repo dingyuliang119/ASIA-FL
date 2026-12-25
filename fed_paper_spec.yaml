@@ -1,0 +1,124 @@
+# fed_paper_spec.yaml —— 论文对比表的输入清单（**u_c1q 线：ConvNeXt-T + UNetDecoderHead，2026-12-14 起**）
+#
+# ⚠ 本文件已整体重写（2026-12-16）：指向 u_c1q 实验线的产物。
+#   旧 spec 指向的 u_pretrain_casia1 / u_fl_lodo_* / u_r1_central_lodo_* 等路径已不存在，
+#   路径错了就是【待填】，不会静默读旧数据。
+#
+# 用法：
+#   python fed_tools/paper_table.py --spec fed_paper_spec.yaml --out-dir paper_tables
+#
+# tag 对照（详见 paper/论文草稿_中文_2026-12-16.md 附录 A）：
+#   base=u_c1q_in1k  A=u_c1q_sd  A41/A43=u_c1q_sd_s41/s43  A+C=u_c1q_sdC  A+D=u_c1q_sdD
+#   A20=u_c1q_sd20  B=u_c1q_B  C=u_c1q_C  D=u_c1q_D
+#   FedAvg=u_c1q_fedavg  OPEN=u_c1q_open  ZERO=u_c1q_zero  Central=u_c1q_central
+#
+# xdom json 的产生（GPU 机，纯推理；--source official 出 columbia/coverage/casia/nist16/dso 全量口径）：
+#   python fed_tools/xdom_table.py --ckpt runs_fed/u_c1q_in1k/pretrain.pth \
+#       --config fed_config_casia1_unet.yaml --source official \
+#       --domains columbia,coverage,casia,nist16,dso \
+#       --img-size 256 --batch-size 4 --seed 0 --out runs_fed/xdom_u_r0.json
+#   （A / Central / FedAvg 同理：ckpt 换 u_c1q_sd/global.pth、u_c1q_central/central.pth、
+#    u_c1q_fedavg/global.pth，--out 换 xdom_u_sd / xdom_u_central / xdom_u_fedavg.json）
+#
+# IMD2020 列（对本文是同域，必须打 †）：
+#   官方 loader（val_tag=6，ValIMD2020_our）从 temper/ 随机抽 200 张 —— 每张都可能与
+#   客户端训练池（1380 张）重叠，随机性现已由 --seed 固定（xdom_table 已补 random.seed）。
+#   推荐改用零泄漏口径：--source split 出的 IMD 留出 test 分片（296 张，与训练三分切分一致）：
+#   python fed_tools/xdom_table.py --ckpt <ckpt> \
+#       --config fed_config_casia1_unet.yaml --source split --domains IMD2020 \
+#       --img-size 256 --batch-size 4 --seed 42 --out runs_fed/xdom_imd_<tag>.json
+#   然后 merge（域取并集）：
+#   python fed_tools/merge_xdom.py --out runs_fed/xdom_u_sd.json \
+#       runs_fed/xdom_u_sd_official.json runs_fed/xdom_imd_u_sd.json
+#
+# train_on 现在支持列表：多个同域列都会打 † 并从均值剔除。
+
+baseline_protocol: mvss      # mvss | catnet —— 主表用哪个基线圈
+
+t1_note: "本表全部数字来自 head=unet（ConvNeXt-T + UNetDecoderHead，28.85M 参数）实验线 u_c1q，2026-12-14 之后重跑。R0 的 CASIAv1 列（服务端预训练源）与 IMD2020 列（客户端训练域）对本文是同域、对基线是跨域，工具打 † 并从均值剔除。Ours 行的均值列是剔除 † 后的 3 列均值（Columbia/Coverage/NIST16），外部行为 5 列均值（含 CASIAv1/IMD2020），两种均值口径不同、不可直接互比。Ours 的 IMD 列取本地留出 test 分片（296 张、无训练泄漏），与外部行的 IMD 测试子集口径亦不同。DSO 不在 MVSS 协议里，只作附加列。"
+
+t3_note: "R1（Central=u_c1q_central）是同预算同数据的集中式上界，R3（A=u_c1q_sd）是本文联邦；`R3 − R1` 读作『联邦机制相对集中式差多少』，`R1 − R0` 读作『多源数据本身值多少』。注意 R1 进 T3 需先补 official 口径的 xdom_u_central.json（central.pth 跑 xdom_table --source official）。"
+
+runs:
+  # ---------------- 主矩阵：R0 / R1 / R2 / R3 ----------------
+  - key: R0
+    train_on: [CASIAv1, IMD2020]
+    label: "Ours: zero-shot (CASIA v1 pretrain, unet head)"
+    label_en: "Ours (zero-shot)"
+    summary: runs_fed/u_c1q_in1k/summary.json
+    xdom: runs_fed/xdom_u_r0.json
+
+  # R1 = 同预算集中式上界（五域 train 池化 2089 张、10 epoch，fed_tools/train_central.py）。
+  # 训练产物在 runs_fed/u_c1q_central/central.json（eval/eval_avg，test 分片口径）；
+  # official 口径的 xdom json 要用 central.pth 跑 xdom_table --source official 补出。
+  - key: R1
+    train_on: [CASIAv1, IMD2020]
+    label: "Ours: centralized multi-source (10ep pooled)"
+    label_en: "Ours (centralized)"
+    xdom: runs_fed/xdom_u_central.json
+
+  # R2 = 各客户端本地独训（"各自为战"下限）。素材由 R2LOCAL 臂产出：
+  #   bash run_ablation_u.sh 跑 ARMS=R2LOCAL → fed_train.py --stage local
+  #   → runs_fed/u_c1q_sd_r2/local_<域>.pth ×5 + local_upper.json（无 summary.json）。
+  # MVSS 口径 xdom：逐域模型×逐域 official 测试集（columbia/Coverage/DSO/NIST16），
+  #   IMD 用 --source split 留出分片，再 merge_xdom 合并成 xdom_u_r2_local.json。
+  # ⚠ R2 的每一格都是"本域模型×本域测试集"（全部同域），所以 train_on 列出全部主列
+  #   —— 五格全打 †、均值为 —，防止"同域分抬均值"。
+  - key: R2
+    train_on: [CASIAv1, Columbia, Coverage, NIST16, IMD2020]
+    label: "Ours: local-only (no aggregation)"
+    label_en: "Ours (local-only)"
+    xdom: runs_fed/xdom_u_r2_local.json
+
+  # R3 = 本文方法（A：soft_dice 准入 + 稀疏 ΔW + sum 融合，10 轮）。
+  - key: R3
+    train_on: [CASIAv1, IMD2020]
+    label: "Ours: federated (ΔW + admission gating)"
+    label_en: "Ours (federated)"
+    summary: runs_fed/u_c1q_sd/summary.json
+    xdom: runs_fed/xdom_u_sd.json
+
+  # ---------------- 对照（进 T1 作为附加行，不占 R0–R3 的语义） ----------------
+  - key: FEDAVG
+    train_on: [CASIAv1, IMD2020]
+    label: "Baseline: FedAvg (full-model, data-weighted)"
+    label_en: "FedAvg"
+    summary: runs_fed/u_c1q_fedavg/summary.json
+    xdom: runs_fed/xdom_u_fedavg.json
+
+  # OPEN：准入门槛关闭对照（全收）。MVSS 口径用于主表"机制对照"行
+  - key: OPEN
+    train_on: [CASIAv1, IMD2020]
+    label: "Control: OPEN (admission gate off, accept-all)"
+    label_en: "OPEN"
+    summary: runs_fed/u_c1q_open/summary.json
+    xdom: runs_fed/xdom_u_open.json
+
+  # ---------------- 消融（只进 T2，不占 T1；补 xdom 后把 in_main 打开才进 T1） ----------------
+  - key: A41
+    train_on: [CASIAv1, IMD2020]
+    in_main: false
+    label: "Ours: seed 41"
+    summary: runs_fed/u_c1q_sd_s41/summary.json
+    xdom: runs_fed/xdom_u_sd_s41.json
+
+  - key: A43
+    train_on: [CASIAv1, IMD2020]
+    in_main: false
+    label: "Ours: seed 43"
+    summary: runs_fed/u_c1q_sd_s43/summary.json
+    xdom: runs_fed/xdom_u_sd_s43.json
+
+  - key: AD
+    train_on: [CASIAv1, IMD2020]
+    in_main: false
+    label: "Ours: + lambda_dice 0.5"
+    summary: runs_fed/u_c1q_sdD/summary.json
+    xdom: runs_fed/xdom_u_sdD.json
+
+  - key: A20
+    train_on: [CASIAv1, IMD2020]
+    in_main: false
+    label: "Ours: 20 rounds"
+    summary: runs_fed/u_c1q_sd20/summary.json
+    xdom: runs_fed/xdom_u_sd20.json

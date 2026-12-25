@@ -1,0 +1,157 @@
+# fed_config.yaml — 联邦训练的旋钮。
+# 模型/损失/增强/学习率/评估口径全部沿用 Convnext_our（utils/config.py + train.py +
+# test_Convnext_HR.py），这里只加"联邦"和"注入"相关的部分。
+
+project:
+  data_root: data_dir      # GPU 机上的统一数据根（每条业务线一个子目录）
+  run_root: runs_fed
+  # 原 test_Convnext_HR.py 读 checkpoint/Convnext_checkpoint/Convnext.pth；
+  # --export-official 会把联邦全局权重写到这里，然后原测试脚本可直接跑。
+  official_ckpt_dir: checkpoint/Convnext_checkpoint
+  official_ckpt_name: Convnext
+
+model:
+  img_size: 256            # = 原 crop_size [256,256]
+
+recipe:                    # 原 utils/config.py 的数值
+  lr_strategy: [2.0e-4, 1.0e-4, 5.0e-5, 2.5e-5, 1.25e-5]
+  learning_step: 5         # ＝ 原 learning_step
+  # 学习率阶梯铺多宽。**默认 faithful，别改**：
+  #   原 utils/config.py 里 lr_decay_step = num_epochs(800) // learning_step(5) = 160，
+  #   是 import 时算死的常数，跟你实际跑多少 epoch 无关 → 跑 60 epoch 时 lr 全程 2e-4。
+  #   spread = 把 5 档铺满本次训练（decay_step = epochs//5）：60 epoch 时第 41 个 epoch
+  #   只剩 2.5e-5，比原脚本低 8 倍，表现为"不收敛"。只做消融时才用。
+  lr_schedule: faithful    # faithful | spread
+  lr_decay_ref: 800        # faithful 模式下 lr_decay_step 的分子（= 原 num_epochs）
+  num_epochs: 40           # 只记录"本次训练预算"，不再影响学习率阶梯
+  batch_size: 24           # 原 train_bs
+  num_workers: 0           # 原 8；Windows 多进程容易卡，先 0
+  loss_scope: batch        # batch = 逐位复刻 train.py
+  lambda_dice: 0.0         # 区域重叠项权重。0 = 逐位复刻原 train.py（它的 dice_loss
+                           # 定义了但被注释掉，实际只有平衡 BCE）。后果不是"训不动"，
+                           # 而是输出概率在 0.5 处系统性超报：CASIA2 实测 pred_frac 是
+                           # gt 的 1.5~2.2 倍，IoU 被 FP 压住。给 0.5 直接优化重叠度，
+                           # 属于**偏离原 recipe** 的改动，做消融时单独报。
+  seed: 40                 # 原 torch.manual_seed(40)
+
+data:
+  # 每条 = 一个客户端。写 data_root 下的子目录名即可（大小写不敏感：
+  # `COVERAGE` 也能对上 `Coverage/`）。kind 由目录名决定，见 fed/data.py::KINDS。
+  #   columbia   fake/ + mask/              掩膜 <stem>_gt.png
+  #   Coverage   fake/ + mask/              掩膜 <stem>forged.tif（fake/ 里的 <n>.tif 是原图）
+  #   DSO        fake/ + mask/              掩膜 <stem>_gt.png
+  #   NIST16     fake/ + mask/              极性翻转（白=未篡改）
+  #   IMD2020    temper/ + mask/            掩膜 <stem>_mask.png，<stem>_orig 当原图
+  # AutoSplice 已从实验中移除（不再进 domains）。读取格式仍支持，想加回来只要在
+  # domains 里补一项 `AutoSplice`（KINDS 里的 autosplice 声明还留着）。
+  domains: [columbia, Coverage, DSO, NIST16, IMD2020]
+  include_authentic: true  # 把 Authentic/、<stem>_orig 当真图混进训练集（推荐开）
+  # 清单：有 fake.txt / alllist.txt 就严格按它读；没有就纯按目录结构配对。
+  # 两种读法都只读、不往数据集目录里写任何文件。
+  train_frac: 0.7
+  admit_frac: 0.15         # 准入集：只给准入用，不进报告
+  min_test: 20
+  limit: 0                 # 每域最多取多少张（0=全量）
+  seed: 42
+
+server_pretrain:           # 可信服务端独有数据（客户端拿不到）
+  sources:
+    # CASIA2 = fake/（篡改）+ Authentic/（真图）+ mask/（<stem>_gt.png）
+    # 只放服务端：客户端那六条业务线里没有它，才谈得上"独有数据预训练"
+    - {root: CASIA2, kind: casia2, weight: 1.0}
+  epochs: 800              # = 原 utils/config.py 的 num_epochs（lr 阶梯 5×160 的基准）
+                           # **必须和 samples_per_epoch 一起读**，别只看这个数。
+                           # 原 train.py 的 1 epoch = train_num 次随机抽样 = 160000 张
+                           # = 6666 step（`Finetune_TrainData.__len__` 返回 160000，
+                           # 与数据集大小无关）；800 epoch = 1.28 亿样本 / 533 万 step。
+                           # 若 samples_per_epoch=0（按数据集大小），CASIA2 的 1 epoch
+                           # 只有 5064 张 / 211 step —— 同一个词差 31 倍。2026-12-02 的
+                           # canary_t200 就是这么被误读的：200 epoch 实际只有 42200 step，
+                           # 折成原 recipe 只有 6.3 个 epoch，不是"跑完 1/4 训练量"。
+                           # 想对齐口径 → --pretrain-samples-per-epoch 160000
+                           # （代价：1 epoch ≈ 20 min，200 epoch ≈ 68 h，量力而行）
+  samples_per_epoch: 0     # 0 = 一个 epoch 抽"数据集大小"那么多张（现状）
+  batch_size: 24           # = 原 train_bs，别用 8：小 batch 让 BN 统计与梯度噪声都偏离原脚本
+  max_per_epoch: 0
+  select_by: iou_fg_t      # 只在带掩膜（篡改）图上池化的前景 IoU，等价"篡改集上测试"口径
+                           # 可选 iou_fg_best_t = 扫阈值后的上限（需 sweep_thr: true）。
+                           # 前者是部署口径，后者是能力口径；报数一律用前者。
+  sweep_thr: true          # 每轮额外扫 19 个阈值，给出 iou_fg_best / thr_best。
+                           # 平衡 BCE 训出来的模型在 sigmoid>0.5 处系统性超报
+                           # （实测 pred_frac 是 gt 的 1.5~2.2 倍），不开这个就会把
+                           # "判决点错位"误读成"主干学不会"。多花的算力可忽略。
+  # train/val 切分（双口径，已定）：
+  #   stride = 论文预训练用：验证集按图等距抽 5%，不动数据量；代价是同一原图的多个
+  #            变体跨到验证集（本机 CASIA2 实测泄漏 222/266 = 83%）。所以 stride 下
+  #            的预训练验证曲线与 best_ep 只能看"学没学起来"，不能当成绩报。
+  #   group  = 主干体检(canary)用：按原图分组切 + 剔除污染，验证集源图与训练集不相交。
+  #            推荐 val_frac 0.02：验证集 106 张（93 张带掩膜），训练集 4635 张。
+  #            别用 0.005 —— 只有 24 张带掩膜的图，选模方差 ≥±0.06，
+  #            canary_t200 的 best_ep=107（0.2817，邻居 0.176/0.252）就是一张噪声尖峰。
+  #   python fed_train.py --stage pretrain --tag canary_v2 \
+  #       --pretrain-epochs 200 --pretrain-split group --pretrain-val-frac 0.02 \
+  #       --pretrain-no-authentic --pretrain-select-by iou_fg_t
+  val_split: stride
+  val_frac: 0.05
+
+federated:
+  # 60 轮：方案 A 的意义在于"门槛跟着模型走"，模型要走得够远才谈得上重标。
+  # 8 轮时有效更新量只有 0.32 个满额 epoch（每轮收 2/5 × ρ0.2 × α0.5 ≈ 4%），
+  # 60 轮 ≈ 2.4 个满额 epoch；单客户端累计本地训练 60 epoch（> 25 轮的要求）。
+  rounds: 60
+  upload_every: 1          # 每 E 轮上行一次；本地累计 E×local_epochs
+  local_epochs: 1          # 保持 1：τ 的噪声底是按 1 轮本地训练量出来的
+  batch_size: 8
+  order: given
+  seed: 42
+  # 末轮把 5 个客户端的本地权重各落一份 client_<域>_r<轮>.pth（284 MB × 5 ≈ 1.4 GB）。
+  # 本地模型只在当轮内存里存在，轮末 load_state(baseline) 就覆盖了，
+  # 不落盘的话"本地模型 vs 服务端模型"的热力图/掩膜对比事后无法复现。
+  save_clients: true
+  save_clients_every: 0    # 0 = 只留末轮；填 10 = 另外每 10 轮留一份（每份 +1.4 GB，慎用）
+
+delta:                     # 上行面：ConvNeXt stage1/2 的通道级 ΔW
+  stages: [1, 2]           # 192 + 384 = 576 通道
+  include_downsample: true
+  include_prompt: false    # prompt 分支默认不上行（消融时开）
+  rho: 0.2                 # 上行通道比例
+  alpha: 0.5               # 注入步长 W ← W + α·ΣΔW
+  signal: delta            # delta | random | full
+  dtype: fp16
+  admit_metric: bce_bal    # 与训练目标同口径（bce 无权重，会被"全预测背景"骗）
+
+  # ---- 门槛：方案 A（每轮在线重标）----
+  admit_tau_mode: online   # online = 每轮用当前全局模型重标（方案 A）
+                           # fixed  = 用下面的 admit_tau 常数（方案 B，2026-11-30 那 8 轮）
+  admit_tau_mult: 1.25     # τ = mult × max|零信息对照的 gain|，与标定口径一致
+  admit_tau_draws: 8       # 每份真载荷配几份对照（perm/gauss 各半）→ 5 客户端 = 40 份/轮
+  # 重标的算力账（本数据集实测）：训练 2123 图/轮、admit 全扫 455 图，
+  # draws=8 → 3640 图 = 1.71× 当轮训练量。每轮都重标 = 总时长 ×2.7；
+  # 摊到每 5 轮一次 = +34%。τ 是慢变量（模型每轮只走 1 个本地 epoch），
+  # 所以默认每 5 轮重标；GPU 富余就设 1（严格逐轮）。
+  admit_tau_every: 5
+  admit_tau_floor: 0.0     # τ 下限；噪声底塌到 0 时兜底，防止"什么都能过"
+
+  # 标定基准值：方案 B 的固定门槛，也是方案 A 的**对照基准**与首轮兜底。
+  admit_tau: 0.001492      # = 1.25 × noise_max(0.001194)，2026-11-27 五域重标
+                           # 工况：runs_fed/main/pretrain.pth，img 256，local_epochs 1，
+                           # 5 域(含 IMD2020)，0.2 幅值、50 份对照，seed 42
+                           # 该 τ 下：收 4/5 个真客户（Coverage 被拒），误收 0/50
+                           # 改数据/改 ckpt/改 local_epochs 都要重标：
+                           #   python fed_tools/calib_tau.py --tag main_v6
+  admit_rho: 0.0           # 相对门槛：gain ≥ ρ × best_gain（online 模式下保持 0）
+  strict: true             # 回滚残差不为 0 就拒
+
+eval:
+  logit_threshold: false   # true = 复刻原脚本 logits>0.5 口径
+  with_img_metrics: true   # 逐图 F1/AUC（原 test_Convnext_HR 口径）
+  # official=false 的原因：data_root 现在就是**客户端训练用的那份数据**，原仓库加载器
+  # 会把 `columbia/fake.txt` 全表读进来（columbia 160 张里 112 张参与过训练）——
+  # 那不是留出集，报出来的数是训练集自测。要开就得另备一份独立测试集。
+  # 真正的泛化数字看 summary.json 里各域的 `test` 分片（15%，全程不参与训练）。
+  official: false
+  local_upper_bound: true  # 额外跑"只用本地数据"的上界参照（轮次=rounds×local_epochs，
+                           # 60 轮时每域 60 epoch，5 域 ≈ 整个联邦流程一半的本地算力）
+                           # 注意：8 轮时 DSO 的上界已经训崩（bce 0.82、pred_frac 0.74），
+                           # 60 epoch 只会更崩 —— 这张表要读"谁还没被训到"，不要当"上限"。
+  batch_size: 4

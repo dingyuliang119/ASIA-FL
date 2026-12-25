@@ -1,0 +1,108 @@
+# fed_config_casia2_fullfit.yaml —— 阶段一：全量数据集中式训练（先保证"能拟合"）
+#
+# 三阶段研究目标（2026-12-04 用户确认，优先级从上到下，不能跳）
+# --------------------------------------------------------------
+#   阶段 1  全量数据集中式训练，必须先拿到"好结果"（本文件）
+#   阶段 2  用部分数据训练，还能量出好结果（剔除比例 = 联邦里客户端本地样本的模拟）
+#   阶段 3  再上联邦学习，验证**参数注入/聚合**带来的泛化收益
+#   判据顺序不能反：阶段 1 没成，阶段 2/3 的一切数字都是伪命题。
+#
+#   阶段 1 的口径必须说清：验收量是 `tr_iou_fg`（训练集 240 张固定探针，关增强、eval 模式），
+#   即"拟合能力"。这不是泛化成绩，原 train.py 报的 NIST16 0.9645 也是同一口径（训练集即验证集）。
+#   泛化留到阶段 2 用 group split 的留出集来量。
+#
+# 相对 2026-12-03 版本（v5_noaug：去真图 + 关增强）的改动
+# --------------------------------------------------------
+#     include_authentic : false → **true**   回到全量（GPU 机 6903 张，含 2251 真图）
+#     epochs            : 200   → 300        全量比 4473 张慢，200 轮 tr_iou_fg 只到 0.563
+#   保留：lambda_dice 0.0（dice 在空掩膜上是死项，已实测）、lr 2e-5、lr_schedule faithful、
+#         aug false（阶段 1 要的是"能拟合"，增强等价于把样本量放大 8 倍、收敛慢 2.75 倍；
+#         阶段 2 做泛化时再开）、batch 24、val_split=group、val_frac 0.01（与 v5 保持可比）。
+#
+# 为什么去掉 dice（实测，batch=24 全固定 p=0.3，gt 8.38%）
+# -------------------------------------------------------
+#   pooled dice 把整个 batch 摊平成一个 dice，真图（gt 全 0）只贡献分母 Σp²：
+#     真图张数   dice值   Σgp/Σp²   真图 dL/dz   篡改正 dL/dz   真图吃掉dice力
+#        0       0.7107   0.2793       -        -1.403e-06        -
+#        8       0.7702   0.1862   1.262e-07   -1.705e-06     19.6%
+#       16       0.8579   0.0931   9.653e-08   -2.168e-06     41.7%
+#       24       1.0000   0.0000   6.288e-12      —           100.0%
+#   真图上 dice 的推力 +1.26e-07 ≈ bce_bal 的 +1.01e-07（1.25 倍）→ 纯重复；
+#   真图占比高时 Σgp 变小、smooth 相对占比变大 → dice 退化成"全图面积惩罚器"，
+#   纯真图 batch 恒 =1、梯度 6e-12（哑掉，只往 loss 灌常数）。
+#   且 train.py:22 定义了 dice_loss 但全文从未调用，loss 只有 mean(BCE * mask1_balance)。
+#
+# 为什么 lr 要 faithful
+# ---------------------
+#   spread 在 10 epoch 内把 lr 从 2e-4 压到 1.25e-5（峰值 1/16），最后 20% 预算没在训练；
+#   faithful 与原仓库一致（前 160 epoch 恒 2e-4），30/200 epoch 都够用。
+#
+# 数据规模（本机只有 351 张真图，GPU 机有 2251 张，以 GPU 机的 summary 为准）
+# ---------------------------------------------------------------------------
+#   本机：4824 训练 / 48 验证   GPU 机：6903 训练 / 69 验证（约 288 step/epoch）
+#   group split 会剔除与验证集共享原图的训练样本，实际训练量比上面少几个百分点。
+#   300 epoch ≈ 86 000 步 ≈ 每图 300 遍。参照：240 张 / batch 24 / 200 遍 = 0.653，
+#   600 遍 = 0.827；数据量涨到 6903 张后，同一遍数会更慢，这是加 epoch 的依据。
+#
+# 判读：只看 tr_iou_fg（训练集 240 张探针，关增强、eval 模式）
+# ------------------------------------------------------------
+#   阶段 1 验收线：tr_iou_fg ≥ 0.85（NIST16 同口径上限是 0.9645，所以这不是天花板问题）
+#     ep150 就 ≥0.85        → 达标，可以停，进阶段 2
+#     ep300 在 0.6~0.85     → 慢但通，先加 epoch（到 500）而不是动别的
+#     ep300 仍 <0.6         → 停。改 batch 48/96 + 梯度累积降噪、或 img_size 512，
+#                             不要再加 epoch
+#   iou_fg_t（group 留出集）在阶段 1 只作记录，**不作验收**；阶段 2 才把它当主指标。
+#
+# 用法
+# ----
+#   python fed_train.py --config fed_config_casia2_fullfit.yaml --stage pretrain \
+#       --tag casia2_full_all --pretrain-epochs 300
+#   # 断了续训：同 tag 加 --resume；--pretrain-max-per-epoch 可先跑小样本冒烟
+
+project:
+  data_root: data_dir
+  run_root: runs_fed
+  official_ckpt_dir: checkpoint/Convnext_checkpoint
+  official_ckpt_name: Convnext
+
+model:
+  img_size: 256
+
+recipe:
+  # 2026-12-03 实测把首项从 2e-4 降到 2e-5（整条阶梯同比降 10 倍）：
+  #   240 张 / batch 24 / 200 遍，同样 2000 步：
+  #     lr 2e-4 → loss 0.362, iou 0.363, best 0.494, 覆盖 2.3x
+  #     lr 2e-5 → loss 0.105, iou 0.653, best 0.749, 覆盖 1.47x
+  #   8 张 / batch 8 时 2e-4 能到 0.964（batch=全集，梯度零噪声）；
+  #   4473 张 / batch 24 覆盖率仅 0.54%，噪声约 13 倍，2e-4 直接把模型顶在平台震荡。
+  #   —— canary(2e-4,200ep) 只到 0.2817、probe10 卡 0.1466、fullfit 126 轮卡 0.18，同一根因。
+  lr_strategy: [2.0e-5, 1.0e-5, 5.0e-6, 2.5e-6, 1.25e-6]
+  learning_step: 5
+  lr_schedule: faithful
+  lr_decay_ref: 800
+  num_epochs: 800
+  batch_size: 24
+  num_workers: 4
+  loss_scope: batch
+  lambda_dice: 0.0           # 回到 train.py：只有 mask_balance BCE
+  dice_mode: image           # λ=0 时无作用，保留以便将来只在篡改图上用 dice
+  seed: 40
+
+server_pretrain:
+  include_authentic: true    # 阶段 1：全量（GPU 机 6903 张，含 2251 真图）。真图是抑制误报的正样本
+  aug: false                 # 阶段 1 关增强，先把"能拟合"拿下；实测同 1000 步 0.305(aug) vs 0.839(no-aug)。阶段 2 再开
+  subset_frac: 1.0           # 阶段 1 = 全量。阶段 2 换成 fed_config_casia2_partial.yaml
+  sources:
+    - {root: CASIA2, kind: casia2, weight: 1.0}
+  epochs: 300
+  batch_size: 24
+  samples_per_epoch: 0
+  train_probe: 240
+  max_per_epoch: 0
+  select_by: tr_iou_fg      # 阶段 1 验收口径：训练集 240 张探针的拟合度。
+                            # 2026-12-05 用 iou_fg_t 跑出的事故：49 张留出集的 sd≈0.02，
+                            # 全局最优落在 ep129（tr_iou_fg 仅 0.2863），而 ep299 是 0.675 —
+                            # 存下来的是"拟合最差档"。只有 tr_iou_fg 与验收线同口径。
+  sweep_thr: true
+  val_split: group
+  val_frac: 0.01

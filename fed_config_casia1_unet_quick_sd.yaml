@@ -1,0 +1,139 @@
+# fed_config_casia1_unet_quick_sd.yaml —— 在 quick 配置上**只改** delta.admit_metric
+#
+# 与 fed_config_casia1_unet_quick.yaml 的唯一差异：
+#     delta.admit_metric: bce_bal  →  soft_dice
+# 其余每一项逐字相同（60 轮预训练 / select_by=iou_fg_t / group 切分 / rho .2 / alpha .5 / tau 走 auto）。
+#
+# 为什么只换准入判据
+# ------------------
+# u_c1q_in1k（bce_bal 准入）把问题指到"筛选器看不见判决点"：
+#   - admit 分片上 bce_bal 逐轮单调下降（columbia .641→.211、DSO 2.432→1.074），
+#     但测试集 cover 从 0.72~1.50 漂到 1.32~4.38，F1@0.5 均值 -0.035；
+#   - 权重层面：融合面 12.09M 参数总位移 1.70%，logit 整体上移约 1.5、背景 sd 1.95→3.53；
+#   - 源域 CASIA1 复算：AUC .894→.938（排序变好），但整条阈值曲线更低（IoU@best -0.08）。
+# bce_bal = 0.5*mean_pos + 0.5*mean_neg，等价于把类别先验从约 10% 抬到 50%：它的极小点
+# 满足 "p*=0.5 当且仅当 真实后验 ~ 正类先验"，所以**只按 bce_bal 筛的准入会一路收下
+# 把概率整体上推的载荷**。换 soft_dice 的理由：它是连续量（不像 iou_fg 那样阶梯化，
+# 参数级注入常常一个像素都不翻 → gain=0 全被拒），又按重叠归一（预测面积膨胀会直接掉分）。
+#
+# 跑法（GPU 机；tau 不能沿用 u_c1q_in1k 那份 —— 标定测的是"该判据下"的噪声底，
+#       换判据就得重标，所以要新建 tag 目录）
+# ---------------------------------------------------------------------------
+#   mkdir -p runs_fed/u_c1q_sd
+#   cp runs_fed/u_c1q_in1k/pretrain.pth runs_fed/u_c1q_sd/   # --stage fed 只认 <tag>/pretrain.pth
+#   python fed_tools/calib_tau.py --config fed_config_casia1_unet_quick_sd.yaml --tag u_c1q_sd
+#   python fed_train.py --stage fed --tag u_c1q_sd \
+#       --config fed_config_casia1_unet_quick_sd.yaml --admit-tau auto
+#
+# 判读：主看 cover 是否被压回 ~1、F1@0.5 是否回升；同时盯 AUC 别掉（排序哨兵）。
+#       cover 若不动 → 准入不是主因，接着上 --lambda-dice（联邦本地训练从本轮起会读）。
+#       注意 config_sha1 与 quick 不同，表里要写明准入判据这一列，别声称"只差一个变量"。
+
+project:
+  data_root: data_dir
+  run_root: runs_fed
+  official_ckpt_dir: checkpoint/Convnext_checkpoint
+  official_ckpt_name: Convnext
+
+model:
+  img_size: 256
+  head: unet
+  dec_dim: 128
+  head_refine: x2
+  # 显式写 0 = 原状（单层 1×1，65 参数）。A/B 的那一跑用 `--head-mid 32` 在命令行覆盖，
+  # 这样两份 run 的 config_sha1 仍然相同。写在这里是为了让 summary.recipe 有据可查。
+  head_mid: 0
+  use_ham: false
+
+recipe:
+  # 原仓库阶梯原值 + faithful 语义（decay_step = 800//5 = 160，与本次轮数无关）
+  # → 60 轮内全程 2e-4，一次不降档。
+  lr_strategy: [2.0e-4, 1.0e-4, 5.0e-5, 2.5e-5, 1.25e-5]
+  learning_step: 5
+  lr_schedule: faithful
+  lr_decay_ref: 800
+  num_epochs: 800         # 只影响阶梯宽度参考值，不影响本次轮数
+  batch_size: 16
+  num_workers: 4
+  loss_scope: batch
+  lambda_dice: 0.0
+  dice_mode: image
+  seed: 40
+
+server_pretrain:
+  include_authentic: false    # CASIA1 没有 Authentic 目录（实测 n_auth=0），开了也是 0
+  aug: true
+  subset_frac: 1.0
+  sources:
+    - {root: CASIA1, kind: casia, weight: 1.0}
+  epochs: 60                  # ← 原 400。693 张图跑 400 轮是过拟合区段，不适合做 A/B
+  batch_size: 16
+  samples_per_epoch: 0
+  # 150 / 693 = 21.6%，占比偏大（每轮多花约 21% 时间），但它同时是"记住了没有"的唯一读数，
+  # 减掉就分不清"A/B 都没学到"和"A/B 都学过头为"。保留。
+  train_probe: 150
+  max_per_epoch: 0
+  select_by: iou_fg_t         # ← 原 tr_iou_fg。按**留出集**选模，否则存的是最过拟合那轮
+  sweep_thr: true             # 必须开：判决点摆幅就是这次要看的量
+  save_every: 10
+  val_split: group
+  val_frac: 0.10              # 920 → 约 93 张验证；再降会让选模噪声盖过效应量
+
+data:
+  domains: [columbia, Coverage, DSO, NIST16, IMD2020]
+  include_authentic: true
+  train_frac: 0.7
+  admit_frac: 0.15
+  min_test: 20
+  limit: 0
+  seed: 42
+
+federated:
+  rounds: 10
+  upload_every: 1
+  local_epochs: 1
+  batch_size: 8
+  order: given
+  seed: 42
+
+delta:
+  stages: [1, 2]
+  include_downsample: true
+  include_prompt: false
+  rho: 0.2
+  alpha: 0.5
+  signal: delta
+  dtype: fp16
+  admit_metric: soft_dice
+  admit_tau: 0.0
+  admit_rho: 0.0
+  strict: true
+
+eval:
+  logit_threshold: false
+  with_img_metrics: true
+  official: true
+  official_max: 0
+  local_upper_bound: true
+  batch_size: 4
+
+# 跑法（GPU 机，两条命令除 --head-mid 外逐项相同）
+# ---------------------------------------------------------------------------
+#   python fed_train.py --config fed_config_casia1_unet_quick.yaml --stage pretrain \
+#       --tag u_c1q_mid0  --pretrain-epochs 60 \
+#       --pretrain-init checkpoint/convnext_t_in1k_base.pth
+#
+#   python fed_train.py --config fed_config_casia1_unet_quick.yaml --stage pretrain \
+#       --tag u_c1q_mid32 --pretrain-epochs 60 --head-mid 32 \
+#       --pretrain-init checkpoint/convnext_t_in1k_mid32.pth
+#
+# 判读（按优先级，全部基于上面那张实测表设的阈值）
+#   1) **cov 平地段中位**：从 2.5~4.9× 降到 1.5× 以下才算真动了。噪声参考：
+#      base60 平地段 cov sd = 0.34、lr2e-4 = 1.49，所以 1.5× 这个门槛远超噪声。
+#   2) **precision_t**：从 0.16~0.22 提到 0.30 以上，同时 recall_t 不塌到 0.20 以下。
+#      只提 prec 不提 recall 是"缩回去不报"，那是变保守，不是变准。
+#   3) **iou_fg_t**：差额要 >0.03 才提（平地段 sd 0.003~0.017，p90 相邻轮 |Δ| 0.041）。
+#   4) 判决点摆幅**不再是判据**。真实数据上中位 0.010，本来就没空间可压缩；
+#      它变大反而是坏事（说明输出分布退化了）。
+#   5) 若 cov 不动、prec 不动，说明瓶颈不在决策层 —— 别再往上加宽（加到 64 也一样），
+#      该回到特征/损失上找。

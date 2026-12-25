@@ -1,0 +1,87 @@
+# fed_config_casia2_boost.yaml —— 只攻 CASIA2：补真图 + 加 dice，目标把 0.20 拉上来
+#
+# 病灶（来自 4979 张全量 + 阈值扫描 + 面积分桶）
+# ------------------------------------------------
+#   IoU 0.2020，阈值 0.2~0.95 全扫不动，oracle 也只 0.2705  → 不是判决点
+#   真值 8.9%、预测 18.1%、覆盖 2.04x                        → 严重超报
+#   分桶：0~1% 0.021 | 1~5% 0.114 | 5~15% 0.280 | 15%+ 0.549 → 小目标全丢
+#
+# 两个改动，各自对症
+# ----------------
+#   1. 真图入训（0 → 351 张 / 6.6%）
+#      训练集原本 n_auth=0，模型从没见过"没有篡改的图"，学到的先验是
+#      "每张图都得吐一块前景"。补真图直接压 FP，对应覆盖 2.04x → 1.x。
+#      对应开关：server_pretrain.include_authentic（缺省跟随 data.include_authentic）。
+#
+#   2. lambda_dice 0 → 0.2
+#      平衡 BCE 按像素等权，0~1% 面积的目标只占 0.5% 的梯度，被 15%+ 大目标
+#      压 30 倍。dice 按区域重叠归一化，小目标权重自动抬高。
+#      为什么只给 0.2：dice_loss 量级约 0.5（含 smooth=1.0），bce_bal 只有 0.03，
+#      给 0.5 会让 dice 完全主导、bce 形同虚设。先用 0.2，跑起来后看 bce_bal 是否
+#      还在降；若 dice 明显主导而 bce 不降，退到 0.1。
+#      注：dice 对全 0 真图的输出是 1-0≈1，会强推 p→0，正好配合真图压 FP。
+#
+# 口径
+# ----
+#   · 与 canary_t200 对齐：单域 CASIA2、batch 24、lr 2e-4 faithful、flip=false
+#   · 原口径：1 epoch = 一遍全量。CASIA2 约 4915 张 → 205 step/epoch，6 epoch = **1230 step**。
+#     canary_t200 是 200×194 = 38800 step = 每图见 188 遍 = 本配置 6-epoch 预算的 31 倍，
+#     所以它没跑够这个理由已经不成立了，本轮比的是"同样 6 遍"下 dice+真图能不能改形状。
+#   · val_split: group 持出，val_frac 0.01 → 约 50 张验证。为什么不给 0.05：group 切分要剔除
+#     与验证集共享源图的训练样本，验证集越大剔得越狠（实测 0.05 时训练集从 5330 掉到 4082，
+#     少了 23%）。0.01 的验证集够选 epoch，最终成绩一律用 dump 全量 4979 张重算，不靠它。
+#
+# 用法（GPU 机，约 2.5~3 h）
+# -------------------------
+#   # A. 纯 CASIA2 从零训（推荐先跑，回答"它自己到底能不能学"）
+#   python fed_train.py --config fed_config_casia2_boost.yaml --stage pretrain \
+#       --tag casia2_boost --pretrain-epochs 6
+#
+#   # B. 从 NIST16 权重起跑（想尽快看到数就用这条；它回答"缺的是初始化还是架构"）
+#   python fed_train.py --config fed_config_casia2_boost.yaml --stage pretrain \
+#       --tag casia2_boost_init --pretrain-epochs 6 \
+#       --pretrain-init checkpoint/Convnext_checkpoint/Convnext_nist16.pth
+#
+# 判读
+# ----
+#   · 覆盖从 2.04x 掉到 1.2x 以内、精度从 0.25 升到 0.5+、全量 IoU 到 0.30+
+#       → 方向对，继续调：真图过采样到 20%、lambda_dice 0.3~0.5
+#   · 大桶(15%+)不掉但小桶(0~1%)仍 <0.05
+#       → loss 权重不是瓶颈，是 256 分辨率下小目标信息没了：
+#         800x552 缩 3 倍后 0.5% 面积只剩约 18x18 像素。下一步换 img_size 512，
+#         或把 fed/data.py::_read 的整图 resize 改成"以篡改为中心的原分辨率裁剪"
+
+project:
+  data_root: data_dir
+  run_root: runs_fed
+  official_ckpt_dir: checkpoint/Convnext_checkpoint
+  official_ckpt_name: Convnext
+
+model:
+  img_size: 256
+
+recipe:
+  lr_strategy: [2.0e-4, 1.0e-4, 5.0e-5, 2.5e-5, 1.25e-5]
+  learning_step: 5
+  lr_schedule: spread        # 见文件头：faithful 在 200 epoch 的末段发散过，短预算要真退火
+  lr_decay_ref: 800
+  num_epochs: 800
+  batch_size: 24
+  num_workers: 4
+  loss_scope: batch
+  lambda_dice: 0.2
+  seed: 40
+
+server_pretrain:
+  include_authentic: true     # ← 关键：补 351 张真图（canary 那次是 0 张）
+  sources:
+    - {root: CASIA2, kind: casia2, weight: 1.0}
+  epochs: 6
+  batch_size: 24
+  samples_per_epoch: 0      # 0 = 跟随数据集大小（原口径：1 epoch = 一遍全量），160000 是原脚本里没被用到的死字段
+  train_probe: 240          # 每 epoch 量一遍训练集固定 240 张：区分"记不住"和"记太熟"
+  max_per_epoch: 0
+  select_by: iou_fg_t
+  sweep_thr: true
+  val_split: group
+  val_frac: 0.01

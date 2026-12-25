@@ -1,0 +1,142 @@
+# fed_config_casia1_fullfit.yaml —— 阶段一（换数据集）：CASIA v1 全量、256、开增强
+#
+# 为什么从 CASIA v2 换成 v1（2026-12-11 用户决定）
+# ------------------------------------------------
+#   1) **可比性**：CASIA v1（920 张篡改，文献里常写 921）是跨域 IML 表格里
+#      出现频率最高的数据集之一，我们跑出来的数能直接放进论文的表里对上号；
+#      而 v2 上"没见过的图"只有 0.135 IoU，等于拿一个没人对得上的口径在自评。
+#   2) **难度**：v1 的篡改块大、边界干净、图小（384×256），同域 IoU 天然高一个档，
+#      "能不能拟合"这种问题在 v1 上几分钟就能看出答案，不用再烧 30 小时。
+#   3) **成本**：920 张 vs 6903 张 = 1/7.5。同样 400 遍，墙钟约 1/7.5，
+#      一次 A/B 从"一天"变成"两小时"，才有资格谈消融。
+#   ⚠️ 换数据集**不会**让跨域变好。v1→NIST16/Columbia 在文献里仍然只有 F1 0.2~0.4。
+#      它的价值是：起点清楚、口径可比、迭代快。跨域的收益仍然要靠 FL 那一层去挣。
+#
+# 与原 v6 配置（fed_config_casia2_fullfit.yaml）的差异，逐条都有理由
+# ----------------------------------------------------------------
+#   sources        : CASIA2 → **CASIA1(v1)**，1 个源
+#   include_authentic: true → **false**（这份 v1 只有 fake/ + mask/，没有原图。
+#                      ⚠ 这不是数据残缺：CASIA v1.0 本身就只发布 921 张篡改图，
+#                      原图（Authentic）是 v2.0 才加进来的。原 train.py 走的
+#                      `Finetune_TrainData` 也是**只训篡改图**（NIST16 564 张），
+#                      所以"只训正样本"是原配方，不是这里偷工。
+#                      代价：模型没有"干净图"负样本，真图误报会偏高，
+#                      `fp_auth` 这一列要单独看，别和 IoU 混为一谈）
+#   aug            : false → **true**（920 张 × 400 遍无增强 = 直接背图；
+#                      探针仍是关增强的，所以 tr_iou_fg 与之前口径一致）
+#   epochs         : 300 → **400**（v6 是 300 遍 / 86 400 步；这里 400 遍只有 17 600 步，
+#                      步数少是因为每 epoch 只有 44 步，不是训练量变小）
+#   batch_size     : 24 → **16**（693/16=44 步/epoch，显存宽裕；15 GB 卡上 256/bs16 很稳）
+#   val_frac       : 0.01 → **0.10**（0.01 只有 9 张，选模/看泛化全是噪声；
+#                      group split 10% ≈ 93 张留出，标准误够用）
+#   train_probe    : 240 → **150**（150/693 = 21.6%，量的是"训练集拟合"，
+#                      不能太大；再大就变成用一半数据当探针）
+#   select_by      : tr_iou_fg → **iou_fg_t**（见下面"选模口径"）
+#   img_size       : 256（v1 原图 384×256，512 只是插值放大，不新增信息，还贵 4 倍）
+#   model.use_ham  : true → **false**（去掉解码器里的 NMF Hamburger。它 0 个可学习参数、
+#                      每次前向随机重抽基底，导致同权重两次评估结果不同；
+#                      详见 model: 段的注释。原仓库文件一个字节没改，纯配置开关）
+#
+# 选模口径（**这条会改变存下来的权重，务必知情**）
+# --------------------------------------------
+#   `select_by: iou_fg_t` = group 留出集（原图不相交）上的 IoU，选"泛化最好的那个 epoch"。
+#   之前的 `tr_iou_fg` 选的是"训练集 240 张拟合最好的 epoch"，在 920 张的小数据上
+#   几乎必然是过拟合最重的那一轮，拿去测跨域只会得到一个更差的数。
+#   → 想回到旧行为，改这一行即可：`select_by: tr_iou_fg`
+#   两个量每一轮都会记录在 history 里，无论选哪个都能看到对方的值。
+#
+# 数据规模与步数账（本机实测，2026-12-11）
+# --------------------------------------
+#   data_dir/CASIA1 : fake 920 张 / mask 920 张 / fake.txt 920 行，缺掩膜 0
+#   group 10% 留出（按原图编号分组、剔除污染）：
+#       验证 93 张（来自 119 张原图） / 训练 693 张 / 被剔除 134 张(16.2%)
+#   剔除量为什么这么大：v1 每张原图平均被拼 2.03 次（680 个原图编号 / 920 张图），
+#   而 93 张验证图牵涉 119 个原图编号，凡共享编号的训练图必须一起拿掉。
+#   → 嫌损失太大就把 val_frac 调到 0.06（790 训练 / 55 验证 / 剔 75），
+#     代价是验证集 55 张时 IoU 的标准误约 0.04，选模会开始挑噪声。
+#   1 epoch = 693 张一遍 = ⌈693/16⌉ = 44 步；400 epoch ≈ 17 600 步 ≈ 每图 400 遍。
+#   参照 v6：300 遍 / 86 400 步。这里遍数多 33%、步数少 80%（每 epoch 图少）。
+#   若 400 轮末段 tr_iou_fg 仍在涨（看 history 最后 40 轮的斜率），再加到 600。
+#
+# 判读
+# ----
+#   阶段 1（拟合自检）：tr_iou_fg。v1 比 v2 容易，合理预期 ep150~250 就到 0.85+。
+#   真正的成绩：`iou_fg_t`（同域留出）+ 跨域表（fed_tools/xdom_table.py）。
+#   两张表都用固定阈值 0.5、只算篡改图、逐图平均 —— 和论文口径一致。
+#
+# 用法
+# ----
+#   # 训练（GPU 机）
+#   python fed_train.py --config fed_config_casia1_fullfit.yaml --stage pretrain \
+#       --tag casia1_v1_256 --pretrain-epochs 400
+#
+#   # ① 同域留出：直接在 summary.json 里读 `iou_fg_t`（93 张、原图不相交、阈值 0.5）
+#   #    注意它同时是 select_by 的口径 → 这个数天然带一点"被挑过"的乐观偏差，
+#   #    跨域表才是干净的外部验证。
+#   # ② 跨域表（真正能和论文对上的那张）
+#   python fed_tools/xdom_table.py --ckpt runs_fed/casia1_v1_256/pretrain.pth \
+#       --config fed_config_casia1_fullfit.yaml --source official \
+#       --domains NIST16,columbia,Coverage,DSO,IMD2020 --out runs_fed/xdom_v1.json
+#
+#   # 想加区域项（压边界超报）就在同一命令后加：--pretrain-lambda-dice 0.2
+#
+# 想要负样本（真图）时怎么加（可选，能显著降真图误报 fp_auth）
+# --------------------------------------------------------------
+#   本份 v1 没有原图。若要补一批"全 0 掩膜"的真图，最省事的是借 v2 的 Authentic
+#   （本机 351 张 / GPU 机 2251 张）。**但要在论文里如实写"负样本来自 CASIA v2"**，
+#   否则"只训 v1"这句话就不成立：
+#        sources:
+#          - {root: CASIA1,          kind: casia1,     weight: 1.0}
+#          - {root: CASIA2/Authentic, kind: authentic, weight: 0.3}
+#   注意两点：
+#     ① `weight` 进的是**源选择概率**（`SourceMixSampler` 按 weight/sum 抽源，
+#        不按张数），所以 weight 0.3 大约等于"每 4 个样本里有 1 个是负样本"。
+#        加了这个源之后 1 epoch 的抽样数会变成 693+2251，步数账要重算。
+#     ② kind=authentic 只认"纯真图目录"，root 必须指到那层目录本身。
+
+project:
+  data_root: data_dir
+  run_root: runs_fed
+  official_ckpt_dir: checkpoint/Convnext_checkpoint
+  official_ckpt_name: Convnext
+
+model:
+  img_size: 256
+  # 解码器 HamDecoder 里那个 NMF "Hamburger"：去掉。
+  #
+  # 它不是训练出来的模块 —— `network/hamburger.py:NMF2D` 有 **0 个可学习参数、
+  # 0 个 buffer**，bases 每次前向都用 `torch.rand` 重抽再做 6 次乘性迭代。
+  # 于是同一权重、同一批图 eval 两次结果都不同（实测池化 IoU 0.06491 / 0.06498），
+  # 任何 <1e-3 的提升都量不出来。设 false 后前向确定，权重键与参数量不变
+  # （旧 ckpt 仍可 strict 加载），结构变成标准残差瓶颈块。
+  use_ham: false
+
+recipe:
+  lr_strategy: [2.0e-5, 1.0e-5, 5.0e-6, 2.5e-6, 1.25e-6]
+  learning_step: 5
+  lr_schedule: faithful
+  lr_decay_ref: 800          # 与原仓库一致：每 160 epoch 降一档
+  num_epochs: 800
+  batch_size: 16
+  num_workers: 4
+  loss_scope: batch
+  lambda_dice: 0.0
+  dice_mode: image
+  seed: 40
+
+server_pretrain:
+  include_authentic: false
+  aug: true
+  subset_frac: 1.0
+  sources:
+    # 目录名以 data_dir 下实际为准：本机是 CASIA1/（fake + mask，无原图）
+    - {root: CASIA1, kind: casia1, weight: 1.0}
+  epochs: 400
+  batch_size: 16
+  samples_per_epoch: 0
+  train_probe: 150
+  max_per_epoch: 0
+  select_by: iou_fg_t
+  sweep_thr: true
+  val_split: group
+  val_frac: 0.10

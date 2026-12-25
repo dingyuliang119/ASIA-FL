@@ -1,0 +1,66 @@
+# fed_config_nist16_holdout.yaml —— NIST16 的真实泛化线（与 insample 版成对使用）
+#
+# 为什么要有这一份
+# ----------------
+# `fed_config_nist16.yaml` 用 `val_split: insample`，验证集是训练集的子集，
+# 只回答"实现对不对"（对照原 train.py 的 0.9645），**那一档 0.94 是记忆成绩**。
+# CASIA2 的 canary_t200 用的是 group 持出（源图不进训练集），评估的 24 张从没训过，
+# 于是 0.18。拿 0.94 和 0.18 相减没有意义 —— 差的是"见过 / 没见过"，不是代码。
+#
+# 这一份把 NIST16 也切成持出，让两档成绩变成可比的同一件事：
+#
+#   实验 A（已有） insample 6ep  → IoU ≈0.94   ← 能拟合
+#   实验 B（本文件）holdout  6ep  → IoU = ?    ← 能泛化
+#
+# 判读
+# ----
+#   · B 掉到 0.2 附近  → 与数据集无关，是"没见过"时的真实水平；
+#                        CASIA2 的 0.18 属于同一档，训练代码可以洗清。
+#   · B 仍在 0.7 以上  → NIST16 能泛化而 CASIA2 不能 → 问题在 CASIA2 的
+#                        读取/配图/掩膜链路，需要逐行查 fed/data.py 的 casia2 分支。
+#
+# 口径说明（与原 recipe 的两处有意偏离，报数时必须写）
+# ----------------------------------------------------
+#   1. val_frac 从 0.05 提到 0.20：564 张的 5% 只有 28 张，IoU 均值标准误约 ±0.08，
+#      分不清 0.2 和 0.5。113 张能把标准误压到 ±0.04，够判定"塌没塌"。
+#      代价是训练集从 564 降到 451，绝对分数会比 insample 那一档低一点，属预期。
+#   2. 训 452 张 → 19 step/epoch，6 epoch = 114 step（insample 版是 564 张 → 24 step/epoch，144 step）。
+#      两者都远小于此前按 160000 算出的 40000 step —— 见 fed/data.py 训练量口径的修正说明。
+#      两档的差别只剩"验证集是否训练过"这一个变量。
+#
+# 用法（GPU 机，约 2.5~3 h）：
+#   python fed_train.py --config fed_config_nist16_holdout.yaml --stage pretrain \
+#       --tag nist16_holdout --pretrain-epochs 6
+
+project:
+  data_root: data_dir
+  run_root: runs_fed
+  official_ckpt_dir: checkpoint/Convnext_checkpoint
+  official_ckpt_name: Convnext
+
+model:
+  img_size: 256
+
+recipe:
+  lr_strategy: [2.0e-4, 1.0e-4, 5.0e-5, 2.5e-5, 1.25e-5]
+  learning_step: 5
+  lr_schedule: faithful
+  lr_decay_ref: 800
+  num_epochs: 800
+  batch_size: 24
+  num_workers: 4
+  loss_scope: batch
+  lambda_dice: 0.0
+  seed: 40
+
+server_pretrain:
+  sources:
+    - {root: NIST16, kind: nist16, weight: 1.0}
+  epochs: 6
+  batch_size: 24
+  samples_per_epoch: 0      # 0 = 跟随数据集大小（原口径：1 epoch = 一遍全量），160000 是原脚本里没被用到的死字段
+  max_per_epoch: 0
+  select_by: iou_fg_t
+  sweep_thr: true
+  val_split: group          # 关键：源图/样本不进训练集，切出真正的持出集
+  val_frac: 0.20            # 113 张，见文件头第 1 条

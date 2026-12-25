@@ -1,0 +1,51 @@
+# fed_config_nist16.yaml —— 主干能力对照（与原 train.py 同口径）
+#
+# 目的：把"我的集中式训练能不能达到原脚本水平"变成一个可证伪的实验。
+# 口径对齐点（缺一条比较就不成立）：
+#   1. 数据：只用 NIST16，全部 564 张入训（原 `Finetune_TrainData` 取 int(len*1)）；
+#   2. 测试集：就是训练集（原 `ValNIST16` 读同一份 alllist.txt）→ val_split: insample；
+#   3. 训练量：原 `Finetune_TrainData.__len__` = alllist.txt 行数 = **564**，不是 160000。
+#      所以 1 epoch = ceil(564/24) = **24 step**（每图过一遍），6 epoch = **144 step**。
+#      160000 是 utils/config.py 里的字段，被 `load_tdata.py:479` 覆盖成数据集大小后就没再用过。
+#   4. batch 24 / Adam lr 2e-4 / 平衡 BCE / lr 阶梯 faithful（decay_step=160）；
+#   5. 判决点：原脚本 `pred > 0.5` 切 logits → 测试脚本用 --mode raw 或 logit_threshold。
+#
+# 用法（GPU 机，约 2.5~3 h）：
+#   python fed_train.py --config fed_config_nist16.yaml --stage pretrain \
+#       --tag nist16_insample --pretrain-epochs 6
+#
+# 判读：跑完 summary.json 的 pretrain.history 末行若 iou_fg_t ≳ 0.95，则"主干 + 我的训练
+#      代码"在原口径下确实能到 0.96 量级；若只有 0.2~0.3，才轮到怀疑实现。
+
+project:
+  data_root: data_dir
+  run_root: runs_fed
+  official_ckpt_dir: checkpoint/Convnext_checkpoint
+  official_ckpt_name: Convnext
+
+model:
+  img_size: 256
+
+recipe:
+  lr_strategy: [2.0e-4, 1.0e-4, 5.0e-5, 2.5e-5, 1.25e-5]
+  learning_step: 5
+  lr_schedule: faithful     # decay_step = 800//5 = 160，前 160 个 epoch 全程 2e-4
+  lr_decay_ref: 800
+  num_epochs: 800           # 只为算出 decay_step，不影响本次 epoch 数
+  batch_size: 24
+  num_workers: 4
+  loss_scope: batch         # 逐位复刻 train.py:165
+  lambda_dice: 0.0          # 原代码 dice 项是注释掉的，不加
+  seed: 40
+
+server_pretrain:
+  sources:
+    - {root: NIST16, kind: nist16, weight: 1.0}
+  epochs: 6
+  batch_size: 24
+  samples_per_epoch: 0      # 0 = 跟随数据集大小；原 train.py 的 1 epoch 就是一遍全量（564 张 = 24 step）
+  max_per_epoch: 0
+  select_by: iou_fg_t       # 只池化带掩膜的验证图；NIST16 全部带掩膜，等价全量
+  sweep_thr: true
+  val_split: insample       # 验证集是训练集子集 —— 与原脚本同口径，不能当泛化成绩
+  val_frac: 0.05

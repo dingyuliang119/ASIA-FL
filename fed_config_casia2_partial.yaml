@@ -1,0 +1,81 @@
+# fed_config_casia2_partial.yaml —— 阶段 2：部分数据集中式训练（模拟客户端本地数据量）
+#
+# 研究目标阶梯（2026-12-04）
+# -------------------------
+#   阶段 1  全量数据能拟合         → fed_config_casia2_fullfit.yaml，验收 tr_iou_fg ≥0.85
+#   阶段 2  部分数据还能量出好结果 → **本文件**
+#   阶段 3  联邦参数注入/聚合，验证泛化收益
+#
+# 与阶段 1 逐字相同、只改一个量：`subset_frac`
+# --------------------------------------------
+#   subset_frac: 1.0 → 0.3333    训练 6903 → 约 2300 张（整组抽，见 fed/data.py::_subset_by_group）
+#   其余全部不动：lr 2e-5 / faithful / batch 24 / λdice 0 / aug false / include_authentic true /
+#   val_split=group / val_frac=0.01 / train_probe 240。**单变量对比**，这样"掉多少分"才是数据量造成的。
+#
+# 三条不变量（都已在代码里保证，改代码时别破坏）
+# ----------------------------------------------
+#   1. **验证集不变**：subset 在 val 切分之后做，阶段 1 与阶段 2 用同一批 group 留出图。
+#   2. **探针不变**：前 240 张（train_probe）强制保留在训练集里，`tr_iou_fg` 跨阶段可比。
+#   3. **整组抽**：同一原图的多个篡改变体不拆开，否则"少数据"里混着近邻重复样本，
+#      数据量看着降了、有效多样性没降。
+#
+# 为什么要"同一 epoch 数"而不是"同一总步数"
+# ----------------------------------------
+#   1 epoch = 数据集一遍。300 epoch = 每张图见 300 遍。阶段 1 与阶段 2 的"每图遍数"相同，
+#   差的只有数据量 —— 这正是联邦里"客户端只有本地几百张、每轮也只过几遍"的那个变量。
+#
+# 判读
+# ----
+#   主指标两个一起看，不许只挑一个：
+#     tr_iou_fg  拟合：应仍能达到 ≥0.85（数据少反而更容易拟合，达不到说明配方不对）
+#     iou_fg_t   泛化：这是阶段 2 的真正结论，也是阶段 3 联邦要改善的对象
+#   预期：tr 高、iou_fg_t 明显低于阶段 1 的留出集。
+#   若 tr 与 iou_fg_t 都掉 → 先查 subset 是不是抽该了（打印的"训练 N 张"对不对）。
+#
+# 用法
+# ----
+#   # 1/3 数据（主实验）
+#   python fed_train.py --config fed_config_casia2_partial.yaml --stage pretrain \
+#       --tag casia2_part1_3 --pretrain-epochs 300
+#   # 1/10 数据（低数据点，同一个文件，命令行覆盖）
+#   python fed_train.py --config fed_config_casia2_partial.yaml --stage pretrain \
+#       --tag casia2_part1_10 --pretrain-epochs 300 --pretrain-subset-frac 0.1
+#   # 断了续训：同 tag 加 --resume
+
+project:
+  data_root: data_dir
+  run_root: runs_fed
+  official_ckpt_dir: checkpoint/Convnext_checkpoint
+  official_ckpt_name: Convnext
+
+model:
+  img_size: 256
+
+recipe:
+  lr_strategy: [2.0e-5, 1.0e-5, 5.0e-6, 2.5e-6, 1.25e-6]
+  learning_step: 5
+  lr_schedule: faithful
+  lr_decay_ref: 800
+  num_epochs: 800
+  batch_size: 24
+  num_workers: 4
+  loss_scope: batch
+  lambda_dice: 0.0
+  dice_mode: image
+  seed: 40
+
+server_pretrain:
+  include_authentic: true
+  aug: false
+  subset_frac: 0.3333        # 阶段 2 的唯一变量：只给 1/3 的训练数据
+  sources:
+    - {root: CASIA2, kind: casia2, weight: 1.0}
+  epochs: 300
+  batch_size: 24
+  samples_per_epoch: 0
+  train_probe: 240
+  max_per_epoch: 0
+  select_by: iou_fg_t
+  sweep_thr: true
+  val_split: group
+  val_frac: 0.01

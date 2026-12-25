@@ -1,0 +1,34 @@
+# --- data / datasets ---
+data_dir/
+Images/
+
+# --- training artifacts / checkpoints ---
+checkpoint/
+runs_fed/
+save_path/
+val_result/
+viz_eval/
+output/
+*.pt
+*.pth
+*.ckpt
+*.pkl
+*.npy
+*.log
+
+# --- temp / scratch ---
+temp/
+temp_ab/
+tmp/
+archive/
+abroot2/
+__pycache__/
+*.pyc
+*.py.orig
+.idea/
+.workbuddy/
+
+# --- paper & generated tables (separate repo) ---
+paper/
+paper_tables/
+实验结果分析/
